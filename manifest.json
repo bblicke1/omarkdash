@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.bblicke1.omarkdash",
+  "name": "omarkDash",
+  "version": "1.0.0",
+  "author": "bblicke1",
+  "license": "MIT",
+  "description": "DGX Spark telemetry from sparkDash in the Omarchy bar: tok/s, model served, TP size, GPU utilization, power, SM clock and temperatures, with a themed dashboard.",
+  "homepage": "https://github.com/bblicke1/omarkdash",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "omarkDash",
+    "description": "Live sparkDash telemetry. Left-click opens the dashboard, middle-click opens settings.",
+    "category": "AI",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "aliases": ["omarkdash"],
+    "defaults": {
+      "serverUrl": "http://127.0.0.1:5555",
+      "tokenFile": "~/.config/omarkdash/token",
+      "dashboardUrl": ""
+    },
+    "schema": [
+      {
+        "key": "serverUrl",
+        "type": "string",
+        "label": "sparkDash URL",
+        "defaultValue": "http://127.0.0.1:5555",
+        "description": "Base URL of your sparkDash server, e.g. http://<spark-ip>:5555 or an https Tailscale Serve URL."
+      },
+      {
+        "key": "tokenFile",
+        "type": "string",
+        "label": "Token file",
+        "defaultValue": "~/.config/omarkdash/token",
+        "description": "File holding sparkDash's SPARKDASH_TOKEN (mode 600). Not needed for a loopback sparkDash without a token."
+      },
+      {
+        "key": "dashboardUrl",
+        "type": "string",
+        "label": "Web dashboard",
+        "defaultValue": "",
+        "description": "Opened by right-click and by the panel's globe button. Empty uses the sparkDash URL."
+      }
+    ]
+  }
+}
