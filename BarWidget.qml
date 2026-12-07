@@ -31,6 +31,16 @@ BarWidget {
   readonly property string rightClick: String(setting("rightClick", M.defaults.rightClick))
 
   property int cycleIndex: 0
+  // llm.model on "all" nodes rotates through every model being served.
+  readonly property int modelCycleSeconds: Math.max(1, Number(setting("modelCycleSeconds", M.defaults.modelCycleSeconds)))
+  property int modelIndex: 0
+  readonly property var activeModels: { engine.revision; return M.activeModels(engine.sparks) }
+  readonly property bool cyclesModels: {
+    for (var i = 0; i < shownItems.length; i++) if (shownItems[i] && shownItems[i].metric === "llm.model" && shownItems[i].spark === "all") return true
+    return false
+  }
+  readonly property var currentModel: activeModels.length ? activeModels[((modelIndex % activeModels.length) + activeModels.length) % activeModels.length] : null
+  function stepModel(delta) { modelIndex = (modelIndex + delta + Math.max(1, activeModels.length)) % Math.max(1, activeModels.length) }
   readonly property var shownItems: {
     if (displayMode !== "cycle" || items.length <= 1) return items
     return [items[((cycleIndex % items.length) + items.length) % items.length]]
@@ -75,10 +85,13 @@ BarWidget {
     if (engine.status === "connecting") return "omarkDash: connecting to " + engine.serverUrl + "…"
     var lines = []
     var head = M.servingHead(engine.sparks)
-    var model = M.evaluate("llm.model", engine.sparks, "auto", engine.fleet)
-    var tp = M.evaluate("cluster.tp", engine.sparks, "auto", engine.fleet)
-    var dp = M.evaluate("llm.dp", engine.sparks, "auto", engine.fleet)
-    if (model.value) lines.push(model.text + " · " + tp.text + " · " + dp.text + " tok/s")
+    var models = M.activeModels(engine.sparks)
+    for (var k = 0; k < models.length; k++) {
+      var md = models[k]
+      var dp = M.evaluate("llm.dp", engine.sparks, md.spark, engine.fleet)
+      var tp = M.evaluate("cluster.tp", engine.sparks, md.spark, engine.fleet)
+      lines.push((k === 0 ? "★ " : "  ") + md.model + " · " + md.sparkName + (tp.value && tp.value !== "TP1" ? " · " + tp.text : "") + " · " + dp.text + " tok/s")
+    }
     for (var i = 0; i < engine.sparks.length; i++) {
       var s = engine.sparks[i]
       if (!s.online) { lines.push(s.name + "  offline"); continue }
@@ -121,6 +134,13 @@ BarWidget {
     repeat: true
     running: root.displayMode === "cycle" && root.items.length > 1 && !hover.hovered
     onTriggered: root.step(1)
+  }
+
+  Timer {
+    interval: root.modelCycleSeconds * 1000
+    repeat: true
+    running: root.cyclesModels && root.activeModels.length > 1 && !hover.hovered
+    onTriggered: root.stepModel(1)
   }
 
   HoverHandler { id: hover }
@@ -168,7 +188,10 @@ BarWidget {
         else root.openWeb()
       } else root.togglePanel()
     }
-    onWheelMoved: function(delta) { if (root.displayMode === "cycle") root.step(delta > 0 ? -1 : 1) }
+    onWheelMoved: function(delta) {
+      if (root.displayMode === "cycle") root.step(delta > 0 ? -1 : 1)
+      else if (root.cyclesModels) root.stepModel(delta > 0 ? -1 : 1)
+    }
 
     // Horizontal bar
     Row {
@@ -198,11 +221,14 @@ BarWidget {
           readonly property bool numeric: r.def ? r.def.kind === "num" : false
           readonly property bool hasSeries: numeric || (r.def && !!r.def.series) || modelData.metric === "fleet.watts"
           readonly property color tint: root.colorFor(modelData, r)
-          readonly property string valueText: modelData.metric === "llm.model" ? M.truncate(r.text, root.maxModelChars) : r.text
+          readonly property bool modelCycle: modelData.metric === "llm.model" && modelData.spark === "all"
+          readonly property string valueText: modelCycle ? (root.currentModel ? M.truncate(root.currentModel.model, root.maxModelChars) : "—")
+                                            : modelData.metric === "llm.model" ? M.truncate(r.text, root.maxModelChars) : r.text
+          readonly property bool idle: modelCycle ? !(root.currentModel && root.currentModel.busy) : r.idle
 
           anchors.verticalCenter: parent.verticalCenter
           spacing: Style.space(4)
-          opacity: engine.status === "stale" ? 0.45 : (root.idleDim && r.idle ? 0.6 : 1)
+          opacity: engine.status === "stale" ? 0.45 : (root.idleDim && idle ? 0.6 : 1)
 
           Text {
             visible: cell.index > 0 && root.separator !== "space"
@@ -323,7 +349,7 @@ BarWidget {
           }
           Text {
             anchors.horizontalCenter: parent.horizontalCenter
-            text: M.truncate(parent.r.text, 4)
+            text: M.truncate(parent.modelData.metric === "llm.model" && parent.modelData.spark === "all" && root.currentModel ? root.currentModel.model : parent.r.text, 4)
             color: root.colorFor(parent.modelData, parent.r)
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
