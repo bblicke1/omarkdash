@@ -26,6 +26,7 @@ var defaults = {
   ],
   displayMode: "all",
   cycleSeconds: 5,
+  modelCycleSeconds: 4,
   separator: "space",
   idleDim: true,
   maxModelChars: 22,
@@ -256,14 +257,54 @@ function workersOf(sparks, head) {
 // else the first online head, else anything online.
 function servingHead(sparks) {
   var i
+  // An explicit cluster head outranks standalone nodes: it is the primary engine.
+  for (i = 0; i < sparks.length; i++) if (sparks[i].online && sparks[i].role === "head" && llms(sparks[i]).length) return sparks[i]
   for (i = 0; i < sparks.length; i++) if (sparks[i].online && isHead(sparks[i]) && llms(sparks[i]).length) return sparks[i]
   for (i = 0; i < sparks.length; i++) if (sparks[i].online && isHead(sparks[i])) return sparks[i]
   for (i = 0; i < sparks.length; i++) if (sparks[i].online) return sparks[i]
   return sparks.length ? sparks[0] : null
 }
 
+// Every model being served right now, the serving head's first.
+// Workers front their head's engine, so they never appear on their own.
+// Returns [{ spark, sparkName, model, busy }].
+function activeModels(sparks) {
+  sparks = sparks || []
+  var head = servingHead(sparks)
+  var order = []
+  if (head && head.online) order.push(head)
+  for (var i = 0; i < sparks.length; i++) if (sparks[i] !== head && sparks[i].online && sparks[i].role !== "worker") order.push(sparks[i])
+  var out = []
+  for (var j = 0; j < order.length; j++) {
+    var list = llms(order[j])
+    for (var k = 0; k < list.length; k++) {
+      var l = list[k]
+      if (l.modelId === undefined || l.modelId === null || l.modelId === "") continue
+      out.push({
+        spark: order[j].id,
+        sparkName: String(order[j].name || order[j].id),
+        model: String(l.modelId).replace(/^.*\//, ""),
+        busy: !!(l.decodeActive || l.prefillActive || (num(l.requestsRunning) || 0) > 0)
+      })
+    }
+  }
+  return out
+}
+
 function select(sparks, sel) {
   sparks = sparks || []
+  // "cluster:<head id>": that unit plus its online workers.
+  if (typeof sel === "string" && sel.indexOf("cluster:") === 0) {
+    var cid = sel.slice(8)
+    var group = []
+    for (var c = 0; c < sparks.length; c++) {
+      if (sparks[c].id !== cid) continue
+      group.push(sparks[c])
+      var ws = workersOf(sparks, sparks[c])
+      for (var w = 0; w < ws.length; w++) if (ws[w].online) group.push(ws[w])
+    }
+    return group
+  }
   if (sel === "all") {
     var on = []
     for (var i = 0; i < sparks.length; i++) if (sparks[i].online) on.push(sparks[i])
