@@ -40,6 +40,28 @@ BarWidget {
     return false
   }
   readonly property var currentModel: activeModels.length ? activeModels[((modelIndex % activeModels.length) + activeModels.length) % activeModels.length] : null
+  // While the model rotates, every Auto / All nodes item except fleet-wide ones
+  // follows the unit (and its workers) serving the model on show. Items pinned
+  // to one unit stay pinned.
+  function follows(item) {
+    if (!item || item.metric === "llm.model" || String(item.metric).indexOf("fleet.") === 0) return false
+    var sel = item.spark || "auto"
+    return sel === "auto" || sel === "all"
+  }
+  function selFor(item) {
+    var sel = (item && item.spark) || "auto"
+    return cyclesModels && currentModel && follows(item) ? "cluster:" + currentModel.spark : sel
+  }
+  // Record sparkline history for every model's unit, so a graph is already
+  // filled in when the rotation reaches it.
+  readonly property var followSeries: {
+    if (!cyclesModels) return []
+    var out = []
+    for (var i = 0; i < activeModels.length; i++)
+      for (var j = 0; j < items.length; j++)
+        if (follows(items[j])) out.push({ metric: items[j].metric, spark: "cluster:" + activeModels[i].spark })
+    return out
+  }
   function stepModel(delta) { modelIndex = (modelIndex + delta + Math.max(1, activeModels.length)) % Math.max(1, activeModels.length) }
   readonly property var shownItems: {
     if (displayMode !== "cycle" || items.length <= 1) return items
@@ -115,7 +137,7 @@ BarWidget {
   Engine {
     id: engine
     settings: root.settings
-    extraSeries: panelLoader.item ? panelLoader.item.wantedSeries : []
+    extraSeries: (panelLoader.item ? panelLoader.item.wantedSeries : []).concat(root.followSeries)
   }
 
   Loader {
@@ -216,7 +238,7 @@ BarWidget {
           id: cell
           required property var modelData
           required property int index
-          readonly property var r: { engine.revision; return M.evaluate(modelData.metric, engine.sparks, modelData.spark || "auto", engine.fleet) }
+          readonly property var r: { engine.revision; return M.evaluate(modelData.metric, engine.sparks, root.selFor(modelData), engine.fleet) }
           readonly property string style: modelData.style || "icon"
           readonly property bool numeric: r.def ? r.def.kind === "num" : false
           readonly property bool hasSeries: numeric || (r.def && !!r.def.series) || modelData.metric === "fleet.watts"
@@ -295,7 +317,7 @@ BarWidget {
             anchors.verticalCenter: parent.verticalCenter
             width: Style.space(38)
             height: Math.round(root.barSize * 0.55)
-            values: { engine.revision; return engine.seriesFor(modelData.metric, modelData.spark || "auto") }
+            values: { engine.revision; return engine.seriesFor(modelData.metric, root.selFor(modelData)) }
             capacity: engine.historyPoints
             stroke: cell.tint
             floor: cell.numeric && cell.r.def.unit === "%" ? 100 : 1
@@ -336,7 +358,7 @@ BarWidget {
 
         Column {
           required property var modelData
-          readonly property var r: { engine.revision; return M.evaluate(modelData.metric, engine.sparks, modelData.spark || "auto", engine.fleet) }
+          readonly property var r: { engine.revision; return M.evaluate(modelData.metric, engine.sparks, root.selFor(modelData), engine.fleet) }
           anchors.horizontalCenter: parent.horizontalCenter
           opacity: root.idleDim && r.idle ? 0.6 : 1
 

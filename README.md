@@ -24,6 +24,8 @@ whole fleet), drawn in one style:
   (power and tok/s summed, temperature max, utilization averaged), or one specific unit.
   *Model served* on `All nodes` rotates through every model being served, the head's first,
   every `modelCycleSeconds` (default 4); scroll the widget to step it, and hover lists them all.
+  While it rotates, every other `Auto` / `All nodes` item except fleet-wide ones follows the
+  unit (plus its workers) serving the model on show; items pinned to one unit stay put.
 - **Style:** value, label + value, icon + value, icon + meter, sparkline + value, status dot.
 - **Colour:** theme, warn/critical thresholds, or accent.
 - **Presets:** Default, Minimal, LLM, Thermals, All.

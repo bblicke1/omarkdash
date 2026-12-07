@@ -293,6 +293,18 @@ function activeModels(sparks) {
 
 function select(sparks, sel) {
   sparks = sparks || []
+  // "cluster:<head id>": that unit plus its online workers.
+  if (typeof sel === "string" && sel.indexOf("cluster:") === 0) {
+    var cid = sel.slice(8)
+    var group = []
+    for (var c = 0; c < sparks.length; c++) {
+      if (sparks[c].id !== cid) continue
+      group.push(sparks[c])
+      var ws = workersOf(sparks, sparks[c])
+      for (var w = 0; w < ws.length; w++) if (ws[w].online) group.push(ws[w])
+    }
+    return group
+  }
   if (sel === "all") {
     var on = []
     for (var i = 0; i < sparks.length; i++) if (sparks[i].online) on.push(sparks[i])
