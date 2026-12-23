@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.bblicke1.omarkdash",
   "name": "omarkDash",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "bblicke1",
   "license": "MIT",
   "description": "DGX Spark telemetry from sparkDash in the Omarchy bar: tok/s, model served, TP size, GPU utilization, power, SM clock and temperatures, with a themed dashboard.",

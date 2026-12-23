@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Metrics.js" as M
 
@@ -13,7 +14,7 @@ Column {
   property var engine: null
   property var host: null
 
-  readonly property color fg: host ? host.fg : Color.foreground
+  readonly property color fg: host ? host.fg : Commons.Color.foreground
   readonly property color dim: host ? host.dim : Qt.darker(fg, 1.55)
   readonly property string fontFamily: host ? host.fontFamily : Style.font.family
   readonly property var settings: host ? host.settings : ({})
@@ -25,6 +26,11 @@ Column {
   readonly property var items: {
     var list = opt("items")
     return Array.isArray(list) && list.length ? list : M.defaults.items
+  }
+  readonly property bool hasModelCycle: {
+    for (var i = 0; i < items.length; i++)
+      if (items[i] && items[i].metric === "llm.model" && items[i].spark === "all") return true
+    return false
   }
   readonly property var metricOptions: M.metricOptions()
   readonly property var sparkOptions: M.sparkOptions(engine ? engine.sparks : [])
@@ -61,13 +67,14 @@ Column {
   Text {
     width: parent.width
     wrapMode: Text.WordWrap
+    textFormat: Text.PlainText
     text: "Each item is one metric from one Spark (or all of them), drawn in one style. Order here is order on the bar."
     color: root.dim
     font.family: root.fontFamily
     font.pixelSize: Style.font.caption
   }
 
-  Text { text: "Presets"; color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
+  Text { textFormat: Text.PlainText; text: "Presets"; color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
   ButtonGroup {
     width: parent.width
     value: ""
@@ -197,12 +204,23 @@ Column {
   NumberField {
     visible: root.opt("displayMode") === "cycle"
     width: parent.width
-    label: "Rotate every (seconds)"
+    label: "Rotate items every (seconds)"
     value: Number(root.opt("cycleSeconds"))
     from: 1; to: 60; stepSize: 1
     foreground: root.fg
     fontFamily: root.fontFamily
     onModified: function(next) { root.persist({ cycleSeconds: next }) }
+  }
+
+  NumberField {
+    visible: root.hasModelCycle
+    width: parent.width
+    label: "Rotate active models every (seconds)"
+    value: Number(root.opt("modelCycleSeconds"))
+    from: 1; to: 60; stepSize: 1
+    foreground: root.fg
+    fontFamily: root.fontFamily
+    onModified: function(next) { root.persist({ modelCycleSeconds: next }) }
   }
 
   Dropdown {
@@ -270,7 +288,8 @@ Column {
     label: "Sections"
     values: root.opt("panelSections")
     options: [
-      { value: "serving", label: "Serving model" },
+      { value: "alerts", label: "Active alerts" },
+      { value: "serving", label: "Serving models" },
       { value: "fleet", label: "Fleet power" },
       { value: "nodes", label: "Node cards" },
       { value: "health", label: "Health findings" }
@@ -314,7 +333,7 @@ Column {
       required property var modelData
       width: root.width
       spacing: Style.space(3)
-      Text { text: modelData.label; color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
+      Text { textFormat: Text.PlainText; text: modelData.label; color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
       TextField {
         width: parent.width
         text: String(root.opt(modelData.key))
@@ -359,6 +378,7 @@ Column {
   Text {
     width: parent.width
     wrapMode: Text.WordWrap
+    textFormat: Text.PlainText
     visible: !!root.engine && !root.engine.wsAvailable
     text: "qt6-websockets is not installed, so omarkDash polls. Install it for a 1 s stream."
     color: root.dim
@@ -369,8 +389,9 @@ Column {
   Text {
     width: parent.width
     wrapMode: Text.WordWrap
+    textFormat: Text.PlainText
     text: root.engine ? ("Status: " + root.engine.status + " · " + root.engine.transportName + (root.engine.lastError && !root.engine.live ? " · " + root.engine.lastError : "")) : ""
-    color: root.engine && root.engine.live ? root.dim : (host ? host.urgentColor : Color.urgent)
+    color: root.engine && root.engine.live ? root.dim : (host ? host.urgentColor : Commons.Color.urgent)
     font.family: root.fontFamily
     font.pixelSize: Style.font.caption
   }

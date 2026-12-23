@@ -2,10 +2,11 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Metrics.js" as M
 
-// omarkDash: sparkDash telemetry in the bar.
+// omarkDash: sparkDash telemetry in the bar (sparkDash v2.95+).
 //   left   = dashboard panel
 //   middle = settings panel
 //   right  = configurable (open web dashboard / reconnect / next item)
@@ -14,10 +15,11 @@ BarWidget {
   id: root
   moduleName: "io.github.bblicke1.omarkdash"
 
-  readonly property color fg: bar ? bar.barForeground : Color.foreground
-  readonly property color urgentColor: bar ? bar.urgent : Color.urgent
-  readonly property color accentColor: Color.accent
-  readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+  readonly property color fg: (bar && bar.barForeground) ? bar.barForeground : Commons.Color.foreground
+  readonly property color urgentColor: (bar && bar.urgent) ? bar.urgent : Commons.Color.urgent
+  readonly property color warningColor: Commons.Color.warning
+  readonly property color accentColor: Commons.Color.accent
+  readonly property string fontFamily: (bar && bar.fontFamily) ? bar.fontFamily : Style.font.family
 
   readonly property var items: {
     var list = setting("items", null)
@@ -95,34 +97,57 @@ BarWidget {
     var mode = item.color || "theme"
     if (mode === "threshold" || mode === "accent") {
       if (r.level >= 2) return urgentColor
-      if (r.level === 1) return accentColor
+      if (r.level === 1) return warningColor
     }
     return mode === "accent" ? accentColor : fg
   }
 
+  // Neutralize markup-shaped dynamic text before passing into shared tooltip sinks.
+  function plain(s) {
+    return String(s === undefined || s === null ? "" : s).replace(/</g, "‹").replace(/>/g, "›")
+  }
+
   function tooltip() {
-    if (engine.status === "notoken") return "omarkDash: sparkDash needs a token in " + engine.tokenPath
-    if (engine.status === "auth") return "omarkDash: sparkDash rejected the token in " + engine.tokenPath
-    if (engine.status === "offline") return "omarkDash: cannot reach sparkDash at " + engine.serverUrl
-    if (engine.status === "connecting") return "omarkDash: connecting to " + engine.serverUrl + "…"
+    if (engine.status === "notoken") return "omarkDash: sparkDash needs a token in " + plain(engine.tokenPath)
+    if (engine.status === "auth") return "omarkDash: sparkDash rejected the token in " + plain(engine.tokenPath)
+    if (engine.status === "offline") return "omarkDash: cannot reach sparkDash at " + plain(engine.serverUrl)
+    if (engine.status === "connecting") return "omarkDash: connecting to " + plain(engine.serverUrl) + "…"
     var lines = []
     var head = M.servingHead(engine.sparks)
     var models = M.activeModels(engine.sparks)
     for (var k = 0; k < models.length; k++) {
       var md = models[k]
-      var dp = M.evaluate("llm.dp", engine.sparks, md.spark, engine.fleet)
-      var tp = M.evaluate("cluster.tp", engine.sparks, md.spark, engine.fleet)
-      lines.push((k === 0 ? "★ " : "  ") + md.model + " · " + md.sparkName + (tp.value && tp.value !== "TP1" ? " · " + tp.text : "") + " · " + dp.text + " tok/s")
+      var dp = M.evaluate("llm.dp", engine.sparks, md.spark, engine.fleet, engine.alerts)
+      var tp = M.evaluate("cluster.tp", engine.sparks, md.spark, engine.fleet, engine.alerts)
+      lines.push((k === 0 ? "★ " : "  ") + plain(md.model) + " · " + plain(md.sparkName) + (tp.value && tp.value !== "TP1" ? " · " + tp.text : "") + " · " + dp.text + " tok/s")
     }
     for (var i = 0; i < engine.sparks.length; i++) {
       var s = engine.sparks[i]
-      if (!s.online) { lines.push(s.name + "  offline"); continue }
-      var g = M.evaluate("gpu.util", engine.sparks, s.id).text
-      var t = M.evaluate("gpu.temp", engine.sparks, s.id).text
-      var p = M.evaluate("gpu.power", engine.sparks, s.id).text
-      var c = M.evaluate("gpu.clock", engine.sparks, s.id).text
-      lines.push(s.name + (s.role === "worker" ? " (worker)" : head && head.id === s.id ? " (head)" : "") + "  " + g + " · " + t + " · " + p + " · " + c)
+      var staleDomains = engine.staleDomainsFor(s.id)
+      var staleTag = staleDomains.length ? " [stale: " + staleDomains.join(",") + "]" : ""
+      if (!s.online) { lines.push(plain(s.name) + "  offline"); continue }
+      var role = M.resolveRole(s)
+      var tag = M.isNas(s) ? " (NAS)" : role === "worker" ? " (worker)" : head && head.id === s.id ? " (head)" : ""
+      if (M.isNas(s)) {
+        var cu = M.evaluate("cpu.util", engine.sparks, s.id, engine.fleet, engine.alerts).text
+        var mp = M.evaluate("mem.pct", engine.sparks, s.id, engine.fleet, engine.alerts).text
+        var dk = M.evaluate("disk.pct", engine.sparks, s.id, engine.fleet, engine.alerts).text
+        lines.push(plain(s.name) + tag + "  CPU " + cu + " · RAM " + mp + " · Disk " + dk + staleTag)
+      } else {
+        var g = M.evaluate("gpu.util", engine.sparks, s.id, engine.fleet, engine.alerts).text
+        var t = M.evaluate("gpu.temp", engine.sparks, s.id, engine.fleet, engine.alerts).text
+        var p = M.evaluate("gpu.power", engine.sparks, s.id, engine.fleet, engine.alerts).text
+        var c = M.evaluate("gpu.clock", engine.sparks, s.id, engine.fleet, engine.alerts).text
+        lines.push(plain(s.name) + tag + "  " + g + " · " + t + " · " + p + " · " + c + staleTag)
+      }
+      if (s.llmMovedTo && s.llmMovedTo.message) lines.push("  ↳ " + plain(s.llmMovedTo.message))
     }
+    var alerts = engine.alerts || []
+    for (var a = 0; a < Math.min(alerts.length, 4); a++) {
+      var al = alerts[a]
+      lines.push((al.severity === "critical" ? "✖ " : "⚠ ") + plain(al.unitName || al.unitId) + ": " + plain(al.label || al.summary || al.ruleName))
+    }
+    if (alerts.length > 4) lines.push("  +" + (alerts.length - 4) + " more alerts")
     if (engine.status === "stale") lines.push("Telemetry is stale")
     lines.push("Left: dashboard · Middle: settings")
     return lines.join("\n")
@@ -179,7 +204,14 @@ BarWidget {
     function status(): string { return engine.status }
     function debug(): string {
       return JSON.stringify({
-        status: engine.status, transport: engine.transportName, ws: engine.wsAvailable, sparks: engine.sparks.length, error: engine.lastError,
+        status: engine.status,
+        transport: engine.transportName,
+        ws: engine.wsAvailable,
+        sparks: engine.sparks.length,
+        alerts: engine.alerts.length,
+        staleUnits: Object.keys(engine.staleCollectors || {}).length,
+        serverVersion: engine.updateStatus ? engine.updateStatus.currentVersion : null,
+        error: engine.lastError,
         panel: panelLoader.status === Loader.Ready ? "ready" : panelLoader.status === Loader.Error ? "error" : "loading",
         opened: panelLoader.item ? panelLoader.item.opened : null,
         mode: panelLoader.item ? panelLoader.item.mode : null,
@@ -225,6 +257,7 @@ BarWidget {
       Text {
         visible: !engine.live && engine.status !== "stale"
         anchors.verticalCenter: parent.verticalCenter
+        textFormat: Text.PlainText
         text: "󱐋 " + ({ notoken: "no token", auth: "auth", offline: "offline", connecting: "…" })[engine.status]
         color: engine.status === "connecting" ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.55) : root.urgentColor
         font.family: root.fontFamily
@@ -238,10 +271,10 @@ BarWidget {
           id: cell
           required property var modelData
           required property int index
-          readonly property var r: { engine.revision; return M.evaluate(modelData.metric, engine.sparks, root.selFor(modelData), engine.fleet) }
+          readonly property var r: { engine.revision; return M.evaluate(modelData.metric, engine.sparks, root.selFor(modelData), engine.fleet, engine.alerts) }
           readonly property string style: modelData.style || "icon"
           readonly property bool numeric: r.def ? r.def.kind === "num" : false
-          readonly property bool hasSeries: numeric || (r.def && !!r.def.series) || modelData.metric === "fleet.watts"
+          readonly property bool hasSeries: numeric || (r.def && !!r.def.series)
           readonly property color tint: root.colorFor(modelData, r)
           readonly property bool modelCycle: modelData.metric === "llm.model" && modelData.spark === "all"
           readonly property string valueText: modelCycle ? (root.currentModel ? M.truncate(root.currentModel.model, root.maxModelChars) : "—")
@@ -256,6 +289,7 @@ BarWidget {
             visible: cell.index > 0 && root.separator !== "space"
             anchors.verticalCenter: parent.verticalCenter
             rightPadding: Style.space(2)
+            textFormat: Text.PlainText
             text: root.separator === "bar" ? "│" : "·"
             color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.35)
             font.family: root.fontFamily
@@ -265,6 +299,7 @@ BarWidget {
           Text {
             visible: cell.style === "icon" || cell.style === "gauge" || (cell.style === "graph" && !cell.hasSeries)
             anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
             text: cell.r.def ? cell.r.def.glyph : ""
             color: cell.tint
             font.family: root.fontFamily
@@ -274,6 +309,7 @@ BarWidget {
           Text {
             visible: cell.style === "label" || cell.style === "dot"
             anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
             text: cell.r.def ? cell.r.def.short : ""
             color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.6)
             font.family: root.fontFamily
@@ -288,7 +324,7 @@ BarWidget {
             height: width
             radius: width / 2
             color: cell.r.value === null ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.3)
-                   : cell.r.level >= 2 ? root.urgentColor : cell.r.level === 1 ? root.accentColor
+                   : cell.r.level >= 2 ? root.urgentColor : cell.r.level === 1 ? root.warningColor
                    : (modelData.color === "accent" ? root.accentColor : root.fg)
           }
 
@@ -308,7 +344,7 @@ BarWidget {
               radius: parent.radius
               width: Math.round(parent.width * Math.max(0, Math.min(1, (Number(cell.r.value) || 0) / Math.max(1, cell.r.max))))
               color: cell.tint
-              Behavior on width { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+              Behavior on width { NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic } }
             }
           }
 
@@ -327,6 +363,7 @@ BarWidget {
           Text {
             visible: cell.style !== "dot" && !(cell.style === "gauge" && cell.numeric)
             anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
             text: cell.valueText
             color: cell.tint
             font.family: root.fontFamily
@@ -347,6 +384,7 @@ BarWidget {
       Text {
         visible: !engine.live
         anchors.horizontalCenter: parent.horizontalCenter
+        textFormat: Text.PlainText
         text: "󱐋"
         color: engine.status === "connecting" || engine.status === "stale" ? root.fg : root.urgentColor
         font.family: root.fontFamily
@@ -358,12 +396,13 @@ BarWidget {
 
         Column {
           required property var modelData
-          readonly property var r: { engine.revision; return M.evaluate(modelData.metric, engine.sparks, root.selFor(modelData), engine.fleet) }
+          readonly property var r: { engine.revision; return M.evaluate(modelData.metric, engine.sparks, root.selFor(modelData), engine.fleet, engine.alerts) }
           anchors.horizontalCenter: parent.horizontalCenter
           opacity: root.idleDim && r.idle ? 0.6 : 1
 
           Text {
             anchors.horizontalCenter: parent.horizontalCenter
+            textFormat: Text.PlainText
             text: parent.r.def ? parent.r.def.glyph : ""
             color: root.colorFor(parent.modelData, parent.r)
             font.family: root.fontFamily
@@ -371,6 +410,7 @@ BarWidget {
           }
           Text {
             anchors.horizontalCenter: parent.horizontalCenter
+            textFormat: Text.PlainText
             text: M.truncate(parent.modelData.metric === "llm.model" && parent.modelData.spark === "all" && root.currentModel ? root.currentModel.model : parent.r.text, 4)
             color: root.colorFor(parent.modelData, parent.r)
             font.family: root.fontFamily

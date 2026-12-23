@@ -2,11 +2,13 @@ import QtQuick
 import QtQuick.Controls
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Metrics.js" as M
 
-// omarkDash panel: serving model, fleet power, and one card per
-// unit. The same popup flips to Settings (middle-click, or "s").
+// omarkDash panel (sparkDash v2.95+): active alerts, serving models (multi-port),
+// fleet power, and one card per unit (Spark, discrete GPU host, Mac, or NAS).
+// The same popup flips to Settings (middle-click, or "s").
 Panel {
   id: root
   moduleName: "io.github.bblicke1.omarkdash"
@@ -20,12 +22,13 @@ Panel {
 
   property string mode: "dashboard"
 
-  readonly property color fg: bar ? bar.foreground : Color.foreground
+  readonly property color fg: (bar && bar.foreground) ? bar.foreground : Commons.Color.foreground
   readonly property color dim: Qt.rgba(fg.r, fg.g, fg.b, 0.55)
   readonly property color faint: Qt.rgba(fg.r, fg.g, fg.b, 0.14)
-  readonly property color accent: Color.accent
-  readonly property color urgentColor: bar ? bar.urgent : Color.urgent
-  readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+  readonly property color accent: Commons.Color.accent
+  readonly property color warningColor: Commons.Color.warning
+  readonly property color urgentColor: (bar && bar.urgent) ? bar.urgent : Commons.Color.urgent
+  readonly property string fontFamily: (bar && bar.fontFamily) ? bar.fontFamily : Style.font.family
 
   readonly property int panelWidth: Math.max(360, Math.min(1000, Number(setting("panelWidth", M.defaults.panelWidth))))
   readonly property var sections: {
@@ -36,7 +39,16 @@ Panel {
   readonly property int nodeColumns: panelWidth >= 640 ? 2 : 1
 
   readonly property var sparks: engine ? engine.sparks : []
+  readonly property var alerts: engine ? engine.alerts : []
   readonly property int rev: engine ? engine.revision : 0
+  readonly property var servingEntries: { root.rev; return M.servingEntries(root.sparks) }
+  readonly property var movedHints: {
+    root.rev
+    var out = []
+    for (var i = 0; i < sparks.length; i++)
+      if (sparks[i] && sparks[i].online && sparks[i].llmMovedTo) out.push({ spark: sparks[i], hint: sparks[i].llmMovedTo })
+    return out
+  }
   readonly property string sparkIds: {
     var ids = []
     for (var i = 0; i < sparks.length; i++) ids.push(sparks[i].id)
@@ -54,14 +66,16 @@ Panel {
     for (var i = 0; i < ids.length; i++) {
       out.push({ metric: "gpu.util", spark: ids[i] })
       out.push({ metric: "gpu.power", spark: ids[i] })
+      out.push({ metric: "llm.decode", spark: ids[i] })
+      out.push({ metric: "llm.prefill", spark: ids[i] })
     }
     return out
   }
 
   function has(section) { return sections.indexOf(section) >= 0 }
-  function ev(metric, sel) { return M.evaluate(metric, root.sparks, sel, engine ? engine.fleet : null) }
+  function ev(metric, sel) { return M.evaluate(metric, root.sparks, sel, engine ? engine.fleet : null, root.alerts) }
   function series(metric, sel) { rev; return engine ? engine.seriesFor(metric, sel) : [] }
-  function levelColor(level, base) { return level >= 2 ? urgentColor : level === 1 ? accent : base }
+  function levelColor(level, base) { return level >= 2 ? urgentColor : level === 1 ? warningColor : base }
   function clamp01(v) { v = Number(v); return isFinite(v) ? Math.max(0, Math.min(1, v)) : 0 }
 
   function persistSettings(values) {
@@ -106,11 +120,12 @@ Panel {
 
   function statusLine() {
     if (!engine) return ""
+    var ver = engine.updateStatus && engine.updateStatus.currentVersion ? " · v" + engine.updateStatus.currentVersion : ""
     switch (engine.status) {
     case "live": {
       var up = 0
       for (var i = 0; i < sparks.length; i++) if (sparks[i].online) up++
-      return "live · " + (engine.refreshInterval / 1000) + " s · " + up + "/" + sparks.length + " nodes online"
+      return "live · " + engine.transportName + " · " + (engine.refreshInterval / 1000) + " s · " + up + "/" + sparks.length + " nodes" + ver
     }
     case "stale": return "stale · last frame " + Math.round((engine.nowMs - engine.lastSnapshotAt) / 1000) + " s ago"
     case "connecting": return "connecting to " + engine.serverUrl
@@ -120,15 +135,56 @@ Panel {
     }
   }
 
-  function llmState(head) {
-    var list = (head && head.metrics && head.metrics.llm) || []
-    var running = 0
-    for (var i = 0; i < list.length; i++) {
-      if (list[i].prefillActive) return "prefilling"
-      if (list[i].decodeActive) return "decoding"
-      running += M.num(list[i].requestsRunning) || 0
+  function llmEntryState(llm) {
+    if (!llm) return "idle"
+    var sl = M.llmSlots(llm)
+    if (sl.prefilling) return "prefilling"
+    if (sl.decoding) return "decoding"
+    if ((sl.running || 0) > 0) return "busy"
+    if (llm.measurementValid !== false) {
+      if ((M.num(llm.prefillTps) || 0) > 0) return "prefilling"
+      if ((M.num(llm.generationTps) || 0) > 0) return "decoding"
     }
-    return running > 0 ? "busy" : "idle"
+    return "idle"
+  }
+
+  function llmSlotsText(llm) {
+    var sl = M.llmSlots(llm)
+    if (sl.running === null && sl.total === null && sl.waiting === null) return "—"
+    var r = sl.running === null ? 0 : Math.round(sl.running)
+    if (sl.total !== null) return r + "/" + Math.round(sl.total)
+    var w = sl.waiting === null ? 0 : Math.round(sl.waiting)
+    return w > 0 ? r + "+" + w : String(r)
+  }
+
+  function llmQueueText(llm) {
+    var sl = M.llmSlots(llm)
+    if (sl.running === null && sl.waiting === null) return "—"
+    return (sl.running === null ? 0 : Math.round(sl.running)) + "+" + (sl.waiting === null ? 0 : Math.round(sl.waiting))
+  }
+
+  function nasSummaryText(nas) {
+    if (!nas) return ""
+    var bits = []
+    var drives = Array.isArray(nas.drives) ? nas.drives : []
+    if (drives.length) {
+      var hot = null, bad = 0
+      for (var i = 0; i < drives.length; i++) {
+        var t = M.num(drives[i].temperatureC)
+        if (t !== null && (hot === null || t > hot)) hot = t
+        if (drives[i].health === "warning" || drives[i].health === "failing") bad++
+      }
+      bits.push(drives.length + " drives" + (hot !== null ? " (max " + Math.round(hot) + "°)" : "") + (bad > 0 ? " · " + bad + " warn" : ""))
+    }
+    var arrays = Array.isArray(nas.arrays) ? nas.arrays : []
+    var degraded = 0
+    for (var j = 0; j < arrays.length; j++) if (arrays[j] && arrays[j].degraded) degraded++
+    if (arrays.length) bits.push(degraded > 0 ? degraded + " RAID degraded" : arrays.length + " RAID ok")
+    if (nas.ups) {
+      var u = nas.ups
+      bits.push("UPS " + (u.onBattery ? "ON BATTERY" : (u.status || "OL")) + (u.chargePct !== null && u.chargePct !== undefined ? " " + Math.round(u.chargePct) + "%" : ""))
+    }
+    return bits.join(" · ")
   }
 
   KeyboardPanel {
@@ -189,6 +245,7 @@ Panel {
 
               Text {
                 anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
                 text: "󱐋"
                 color: root.accent
                 font.family: root.fontFamily
@@ -198,12 +255,22 @@ Panel {
               Column {
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: Style.space(2)
-                Text {
-                  text: root.mode === "settings" ? "omarkDash · Settings" : "omarkDash"
-                  color: root.fg
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.title
-                  font.bold: true
+                Row {
+                  spacing: Style.space(6)
+                  Text {
+                    textFormat: Text.PlainText
+                    text: root.mode === "settings" ? "omarkDash · Settings" : "omarkDash"
+                    color: root.fg
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.title
+                    font.bold: true
+                  }
+                  Chip {
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: !!(root.engine && root.engine.updateStatus && root.engine.updateStatus.updateAvailable === true && root.engine.updateStatus.latestVersion)
+                    strong: true
+                    text: root.engine && root.engine.updateStatus && root.engine.updateStatus.latestVersion ? "v" + root.engine.updateStatus.latestVersion + " available" : ""
+                  }
                 }
                 Row {
                   spacing: Style.space(6)
@@ -214,6 +281,7 @@ Panel {
                            : root.engine && root.engine.status === "connecting" ? root.dim : root.urgentColor
                   }
                   Text {
+                    textFormat: Text.PlainText
                     text: { root.rev; root.engine ? root.engine.nowMs : 0; return root.statusLine() }
                     color: root.dim
                     font.family: root.fontFamily
@@ -278,8 +346,9 @@ Panel {
             bottomPadding: Style.space(16)
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
             text: root.engine && root.engine.status === "notoken"
-                  ? "This sparkDash requires a token.\nPut it in " + root.engine.tokenPath + " (mode 600)."
+                  ? "sparkDash requires a token.\nPut it in " + root.engine.tokenPath + " (mode 600)."
                   : root.engine && root.engine.status === "auth"
                     ? "sparkDash rejected the token in " + root.engine.tokenPath + "."
                     : "Waiting for the first snapshot from " + (root.engine ? root.engine.serverUrl : "") + "…"
@@ -288,21 +357,94 @@ Panel {
             font.pixelSize: Style.font.body
           }
 
-          // ─── Serving ───────────────────────────────────────────
+          // ─── Active Alerts (v2.95+ WS payload.alerts.active) ───
+          Card {
+            id: alertsCard
+            visible: root.mode === "dashboard" && root.has("alerts") && root.alerts.length > 0
+            width: column.width
+            readonly property bool hasCritical: {
+              for (var i = 0; i < root.alerts.length; i++) if (root.alerts[i] && root.alerts[i].severity === "critical") return true
+              return false
+            }
+            borderSpec: Border.flat(Qt.rgba(hasCritical ? root.urgentColor.r : root.warningColor.r,
+                                            hasCritical ? root.urgentColor.g : root.warningColor.g,
+                                            hasCritical ? root.urgentColor.b : root.warningColor.b, 0.45), 1)
+
+            Column {
+              width: parent.width
+              spacing: Style.space(5)
+
+              Text {
+                textFormat: Text.PlainText
+                text: "ACTIVE ALERTS (" + root.alerts.length + ")"
+                color: alertsCard.hasCritical ? root.urgentColor : root.warningColor
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+
+              Repeater {
+                model: root.alerts
+
+                Text {
+                  required property var modelData
+                  width: parent.width
+                  wrapMode: Text.WordWrap
+                  textFormat: Text.PlainText
+                  text: (modelData.severity === "critical" ? "󰅚 " : "󰀦 ")
+                        + String(modelData.unitName || modelData.unitId || "")
+                        + " · "
+                        + String(modelData.label || modelData.summary || modelData.ruleName || "")
+                  color: modelData.severity === "critical" ? root.urgentColor : root.warningColor
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+              }
+            }
+          }
+
+          // ─── Moved-engine hints (spark.llmMovedTo) ─────────────
           Repeater {
-            model: root.mode === "dashboard" && root.has("serving") ? root.sparks : []
+            model: root.mode === "dashboard" && root.has("serving") ? root.movedHints : []
+
+            Card {
+              required property var modelData
+              width: column.width
+              borderSpec: Border.flat(Qt.rgba(root.warningColor.r, root.warningColor.g, root.warningColor.b, 0.35), 1)
+
+              Text {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+                text: "󰀦 " + String(modelData.spark.name || modelData.spark.id) + ": " + String(modelData.hint.message || ("LLM answered on " + (modelData.hint.workerName || modelData.hint.workerId)))
+                color: root.warningColor
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
+          }
+
+          // ─── Serving (multi-port aware) ────────────────────────
+          Repeater {
+            model: root.mode === "dashboard" && root.has("serving") ? root.servingEntries : []
 
             Card {
               id: serving
               required property var modelData
-              readonly property var llm: {
-                root.rev
-                var list = (modelData.metrics && modelData.metrics.llm) || []
-                for (var i = 0; i < list.length; i++) if (list[i].available) return list[i]
-                return null
+              readonly property var spark: modelData.spark
+              readonly property var llm: modelData.llm
+              readonly property string state: root.llmEntryState(llm)
+              readonly property var ttftInfo: M.llmTtft(llm)
+              readonly property var kvPct: M.llmKvPct(llm)
+              readonly property var cacheHitPct: M.llmCacheHitPct(llm)
+              readonly property var sessions: M.conversationsForPort(spark, llm ? llm.port : null)
+              readonly property string idleSince: {
+                root.engine ? root.engine.nowMs : 0
+                return state === "idle" && llm && llm.lastActiveAt ? M.fmtSince(llm.lastActiveAt, root.engine ? root.engine.nowMs : Date.now()) : ""
               }
-              readonly property string state: root.llmState(modelData)
-              visible: modelData.online && llm !== null && modelData.role !== "worker"
+              readonly property var reqOk24h: M.num(llm ? llm.requestsOk24h : null)
+              readonly property var reqFail24h: M.num(llm ? llm.requestsFailed24h : null)
+              readonly property bool hasReq24h: reqOk24h !== null || reqFail24h !== null
               width: column.width
 
               Column {
@@ -319,6 +461,7 @@ Panel {
                     anchors.rightMargin: Style.space(8)
                     anchors.verticalCenter: parent.verticalCenter
                     elide: Text.ElideRight
+                    textFormat: Text.PlainText
                     text: serving.llm ? String(serving.llm.modelId || "model").replace(/^.*\//, "") : ""
                     color: root.fg
                     font.family: root.fontFamily
@@ -330,10 +473,16 @@ Panel {
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: Style.space(4)
-                    Chip { strong: true; text: root.ev("cluster.tp", serving.modelData.id).text }
-                    Chip { visible: !!(serving.llm && serving.llm.backend); text: serving.llm ? String(serving.llm.backend) : "" }
+                    Chip { strong: true; text: root.ev("cluster.tp", serving.spark.id).text }
+                    Chip {
+                      visible: !!(serving.llm && serving.llm.backend)
+                      text: serving.llm ? (String(serving.llm.backend) + (serving.llm.engineVersion ? " " + String(serving.llm.engineVersion) : "")) : ""
+                    }
                     Chip { visible: !!(serving.llm && serving.llm.contextLength); text: serving.llm ? "ctx " + M.fmtTokens(serving.llm.contextLength) : "" }
-                    Chip { text: serving.state; strong: serving.state !== "idle" }
+                    Chip {
+                      text: serving.idleSince ? ("idle · " + serving.idleSince) : serving.state
+                      strong: serving.state !== "idle"
+                    }
                   }
                 }
 
@@ -343,32 +492,100 @@ Panel {
                   StatTile {
                     width: (parent.width - parent.spacing) / 2
                     label: "DECODE"
-                    value: serving.llm ? M.fmtTps(M.num(serving.llm.generationTps)) : "—"
+                    value: M.fmtTps(M.measuredRate(serving.llm, "generationTps"))
                     unit: "tok/s"
                     hot: serving.state === "decoding"
-                    values: root.series("llm.decode", "auto")
+                    values: root.series("llm.decode", serving.spark.id)
                   }
                   StatTile {
                     width: (parent.width - parent.spacing) / 2
                     label: "PREFILL"
-                    value: serving.llm ? M.fmtTps(M.num(serving.llm.prefillTps)) : "—"
+                    value: M.fmtTps(M.measuredRate(serving.llm, "prefillTps"))
                     unit: "tok/s"
                     hot: serving.state === "prefilling"
-                    values: root.series("llm.prefill", "auto")
+                    values: root.series("llm.prefill", serving.spark.id)
                   }
                 }
 
                 Flow {
                   width: parent.width
                   spacing: Style.space(14)
-                  KeyValue { label: "slots"; value: root.ev("llm.slots", serving.modelData.id).text }
-                  KeyValue { label: "queue"; value: root.ev("llm.queue", serving.modelData.id).text }
-                  KeyValue { label: "kv"; value: root.ev("llm.kv", serving.modelData.id).text; level: root.ev("llm.kv", serving.modelData.id).level }
-                  KeyValue { visible: value !== "—"; label: "ttft p95"; value: root.ev("llm.ttft", serving.modelData.id).text }
-                  KeyValue { visible: !!(serving.llm && serving.llm.mtpAcceptanceRate); label: "mtp"; value: serving.llm && serving.llm.mtpAcceptanceRate ? Math.round(serving.llm.mtpAcceptanceRate * 100) + "%" : "" }
+                  KeyValue { label: "slots"; value: root.llmSlotsText(serving.llm) }
+                  KeyValue { label: "queue"; value: root.llmQueueText(serving.llm); level: (M.llmSlots(serving.llm).waiting || 0) > 0 ? 1 : 0 }
+                  KeyValue {
+                    visible: serving.kvPct !== null
+                    label: "kv"
+                    value: serving.kvPct !== null ? Math.round(serving.kvPct) + "%" : "—"
+                    level: serving.kvPct !== null ? (serving.kvPct >= 95 ? 2 : serving.kvPct >= 85 ? 1 : 0) : 0
+                  }
+                  KeyValue {
+                    visible: serving.cacheHitPct !== null
+                    label: "cache"
+                    value: serving.cacheHitPct !== null ? Math.round(serving.cacheHitPct) + "%" : ""
+                  }
+                  KeyValue {
+                    visible: M.num(serving.llm ? serving.llm.perStreamTps : null) !== null
+                    label: "stream"
+                    value: M.fmtTps(M.num(serving.llm ? serving.llm.perStreamTps : null)) + " t/s"
+                  }
+                  KeyValue {
+                    visible: serving.ttftInfo.value !== null
+                    label: serving.ttftInfo.isP95 ? "ttft p95" : "ttft"
+                    value: serving.ttftInfo.value !== null ? M.format(M.byId["llm.ttft"], serving.ttftInfo.value) : "—"
+                    level: serving.ttftInfo.value !== null ? (serving.ttftInfo.value >= 8 ? 2 : serving.ttftInfo.value >= 3 ? 1 : 0) : 0
+                  }
+                  KeyValue {
+                    visible: M.num(serving.llm ? serving.llm.itlP95Seconds : null) !== null
+                    label: "itl p95"
+                    value: M.num(serving.llm ? serving.llm.itlP95Seconds : null) !== null ? Math.round(Number(serving.llm.itlP95Seconds) * 1000) + "ms" : ""
+                  }
+                  KeyValue {
+                    visible: M.num(serving.llm ? serving.llm.mtpAcceptanceRate : null) !== null
+                    label: "mtp"
+                    value: {
+                      var v = M.num(serving.llm ? serving.llm.mtpAcceptanceRate : null)
+                      return v === null ? "" : Math.round(v <= 1 ? v * 100 : v) + "%"
+                    }
+                  }
+                  KeyValue {
+                    visible: M.num(serving.llm ? serving.llm.requestsPerSec : null) !== null
+                    label: "req/s"
+                    value: M.format(M.byId["llm.reqRate"], M.num(serving.llm ? serving.llm.requestsPerSec : null))
+                  }
+                  KeyValue {
+                    visible: serving.hasReq24h
+                    label: "24h"
+                    value: {
+                      var o = serving.reqOk24h === null ? 0 : Math.round(serving.reqOk24h)
+                      var f = serving.reqFail24h === null ? 0 : Math.round(serving.reqFail24h)
+                      return f > 0 ? M.fmtTokens(o) + " ok · " + f + " fail" : M.fmtTokens(o) + " ok"
+                    }
+                    level: M.llmReq24hFailureRate(serving.reqOk24h, serving.reqFail24h) > 0.05 ? 1 : 0
+                  }
                   KeyValue { label: "out"; value: serving.llm ? M.fmtTokens(M.num(serving.llm.totalOutputTokens)) : "—" }
                   KeyValue { label: "in"; value: serving.llm ? M.fmtTokens(M.num(serving.llm.totalPromptTokens)) : "—" }
-                  KeyValue { label: "port"; value: serving.llm ? String(serving.llm.port) : "" }
+                  KeyValue { label: "port"; value: serving.llm && serving.llm.port ? String(serving.llm.port) : "" }
+                }
+
+                // Active coding-agent / harness sessions routed to this port (v2.95+ occupancy)
+                Flow {
+                  visible: serving.sessions.length > 0
+                  width: parent.width
+                  spacing: Style.space(6)
+                  Text {
+                    textFormat: Text.PlainText
+                    text: "sessions"
+                    color: root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
+                  Repeater {
+                    model: serving.sessions
+                    Chip {
+                      required property var modelData
+                      text: String(modelData.source || "agent") + " · " + M.truncate(modelData.handle || modelData.id || "", 20)
+                    }
+                  }
                 }
               }
             }
@@ -379,7 +596,8 @@ Panel {
             id: fleetCard
             visible: root.mode === "dashboard" && root.has("fleet") && !!(root.engine && root.engine.fleet)
             width: column.width
-            readonly property var f: root.engine ? root.engine.fleet : null
+            readonly property var fp: M.fleetPowerData(root.engine ? root.engine.fleet : null)
+            readonly property var ftemp: { root.rev; return root.ev("fleet.temp", "all") }
 
             Row {
               width: parent.width
@@ -388,14 +606,20 @@ Panel {
               Column {
                 width: Math.round(parent.width * 0.34)
                 spacing: Style.space(2)
-                Text { text: "FLEET POWER"; color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
+                Text { textFormat: Text.PlainText; text: "FLEET POWER"; color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
                 Row {
                   spacing: Style.space(4)
                   Text {
-                    text: fleetCard.f ? Math.round(fleetCard.f.currentWatts30s) : "—"
+                    textFormat: Text.PlainText
+                    text: fleetCard.fp && fleetCard.fp.watts !== null ? Math.round(fleetCard.fp.watts) : "—"
                     color: root.fg; font.family: root.fontFamily; font.pixelSize: Style.font.display; font.bold: true
                   }
-                  Text { anchors.baseline: parent.children[0].baseline; text: "W est."; color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
+                  Text {
+                    anchors.baseline: parent.children[0].baseline
+                    textFormat: Text.PlainText
+                    text: fleetCard.fp && fleetCard.fp.source === "wall" ? "W wall" : fleetCard.fp && fleetCard.fp.source === "wall+est" ? "W wall*" : "W est."
+                    color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption
+                  }
                 }
               }
               Column {
@@ -412,11 +636,17 @@ Panel {
                 Flow {
                   width: parent.width
                   spacing: Style.space(12)
-                  readonly property var f: fleetCard.f
-                  KeyValue { label: "24 h"; value: parent.f ? parent.f.energy24hKwh.toFixed(2) + " kWh" : "—" }
-                  KeyValue { label: "31 d"; value: parent.f ? parent.f.energy31dKwh.toFixed(1) + " kWh" : "—" }
+                  readonly property var fp: fleetCard.fp
+                  KeyValue { label: "24 h"; value: parent.fp && parent.fp.energy24hKwh !== null ? parent.fp.energy24hKwh.toFixed(2) + " kWh" : "—" }
+                  KeyValue { label: "31 d"; value: parent.fp && parent.fp.energy31dKwh !== null ? parent.fp.energy31dKwh.toFixed(1) + " kWh" : "—" }
                   KeyValue { label: "per token"; value: root.ev("fleet.whtok", "auto").text }
-                  KeyValue { label: "out 24 h"; value: parent.f ? M.fmtTokens(parent.f.outputTokens24h) : "—" }
+                  KeyValue { label: "out 24 h"; value: parent.fp && parent.fp.outputTokens24h !== null ? M.fmtTokens(parent.fp.outputTokens24h) : "—" }
+                  KeyValue {
+                    visible: fleetCard.ftemp.value !== null
+                    label: "avg temp"
+                    value: fleetCard.ftemp.text
+                    level: fleetCard.ftemp.level
+                  }
                 }
               }
             }
@@ -437,10 +667,20 @@ Panel {
                 id: node
                 required property var modelData
                 readonly property var s: modelData
+                readonly property bool isNas: M.isNas(s)
+                readonly property bool isMac: M.isMac(s)
+                readonly property bool isDiscrete: M.isDiscreteHost(s)
                 readonly property var g: (s.metrics && s.metrics.gpu) || {}
                 readonly property var t: g.throttle || {}
+                readonly property var vram: g.vram || {}
                 readonly property var um: (s.metrics && s.metrics.unifiedMemory) || {}
+                readonly property var ram: (s.metrics && s.metrics.ram) || {}
+                readonly property var mem: um.total ? um : ram
                 readonly property var cpu: (s.metrics && s.metrics.cpu) || {}
+                readonly property var nas: (s.metrics && s.metrics.nas) || null
+                readonly property var staleDomains: root.engine ? root.engine.staleDomainsFor(s.id) : []
+                readonly property string workerSub: String(s.workerLabel || s.workerDerivedLabel || "").replace(/^.*\//, "")
+                readonly property var diskPct: M.maxDiskPct(s)
                 visible: s.online || root.showOffline
                 width: (column.width - (root.nodeColumns - 1) * Style.space(10)) / root.nodeColumns
 
@@ -458,28 +698,31 @@ Panel {
                       Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
                         width: Style.space(7); height: width; radius: width / 2
-                        color: node.s.online ? root.accent : root.urgentColor
+                        color: !node.s.online ? root.urgentColor : node.staleDomains.length > 0 ? root.warningColor : root.accent
                       }
                       Text {
+                        textFormat: Text.PlainText
                         text: node.s.name || node.s.id
                         color: root.fg
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.subtitle
                         font.bold: true
                       }
-                      Chip { anchors.verticalCenter: parent.verticalCenter; text: node.s.role || "unit" }
-                      Text {
+                      Chip {
                         anchors.verticalCenter: parent.verticalCenter
-                        visible: !!node.s.workerLabel
-                        text: node.s.workerLabel || ""
-                        color: root.dim
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.caption
+                        text: node.isNas ? "NAS" : node.isMac ? "Mac" : (M.resolveRole(node.s) || "unit")
+                      }
+                      Chip {
+                        anchors.verticalCenter: parent.verticalCenter
+                        visible: node.staleDomains.length > 0
+                        text: "stale"
+                        warn: true
                       }
                     }
                     Text {
                       anchors.right: parent.right
                       anchors.verticalCenter: parent.verticalCenter
+                      textFormat: Text.PlainText
                       text: node.s.online ? "up " + M.fmtUptime(node.s.uptime) : (node.s.offlineReason || "offline")
                       color: root.dim
                       font.family: root.fontFamily
@@ -487,34 +730,69 @@ Panel {
                     }
                   }
 
+                  Text {
+                    visible: node.s.online && node.workerSub !== ""
+                    width: parent.width
+                    elide: Text.ElideRight
+                    textFormat: Text.PlainText
+                    text: "↳ " + node.workerSub
+                    color: root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
+
+                  // GPU / Spark / Mac node body
                   Column {
-                    visible: node.s.online
+                    visible: node.s.online && !node.isNas
                     width: parent.width
                     spacing: Style.space(5)
 
-                    Meter { label: "GPU"; value: M.num(node.g.usage) / 100; text: M.format(M.byId["gpu.util"], M.num(node.g.usage)) }
                     Meter {
-                      label: "MEM"
-                      value: M.num(node.um.percentage) / 100
-                      level: node.um.oomRisk === "high" ? 1 : node.um.oomRisk === "critical" ? 2 : 0
-                      text: node.um.used ? (node.um.used / 1024).toFixed(0) + "/" + (node.um.total / 1024).toFixed(0) + " GB" : "—"
+                      label: "GPU"
+                      value: (M.num(node.g.usage) || 0) / 100
+                      text: M.format(M.byId["gpu.util"], M.num(node.g.usage))
                     }
                     Meter {
+                      visible: node.isDiscrete && M.num(node.vram.total) !== null && Number(node.vram.total) > 0
+                      label: "VRAM"
+                      value: (M.num(node.vram.percentage) || 0) / 100
+                      level: (M.num(node.vram.percentage) || 0) >= 97 ? 2 : (M.num(node.vram.percentage) || 0) >= 92 ? 1 : 0
+                      text: node.vram.used !== undefined && node.vram.total ? (node.vram.used / 1024).toFixed(1).replace(/\.0$/, "") + "/" + (node.vram.total / 1024).toFixed(0) + " GB" : "—"
+                    }
+                    Meter {
+                      label: node.isDiscrete ? "RAM" : "MEM"
+                      value: (M.num(node.mem.percentage) || 0) / 100
+                      level: node.um.oomRisk === "critical" || node.ram.memoryPressure === "critical" ? 2
+                             : (node.um.oomRisk === "high" || node.ram.memoryPressure === "warning" ? 1 : 0)
+                      text: node.mem.used !== undefined && node.mem.total ? (node.mem.used / 1024).toFixed(0) + "/" + (node.mem.total / 1024).toFixed(0) + " GB" : "—"
+                    }
+                    Meter {
+                      visible: !!(node.g.power && (M.num(node.g.power.draw) !== null))
                       label: "PWR"
-                      value: node.g.power ? M.num(node.g.power.draw) / Math.max(1, M.num(node.g.power.limit) || 120) : 0
-                      text: node.g.power ? Math.round(node.g.power.draw) + "/" + Math.round(node.g.power.limit) + " W" : "—"
+                      value: node.g.power ? (M.num(node.g.power.draw) || 0) / Math.max(1, M.num(node.g.power.limit) || 120) : 0
+                      text: node.g.power && M.num(node.g.power.draw) !== null
+                            ? Math.round(node.g.power.draw) + (M.num(node.g.power.limit) ? "/" + Math.round(node.g.power.limit) : "") + " W"
+                            : "—"
                     }
                     Meter {
+                      visible: M.num(node.t.smClockMHz) !== null
                       label: "SM"
-                      value: M.num(node.t.smClockPct) / 100
-                      level: node.t.active ? 2 : 0
+                      value: (M.num(node.t.smClockPct) || 0) / 100
+                      level: (node.t.thermal || node.t.hwSlowdown) ? 2 : (node.t.active ? 1 : 0)
                       text: node.t.smClockMHz ? node.t.smClockMHz + " MHz" : "—"
                     }
                     Meter {
+                      visible: M.num(node.g.temperature) !== null || M.num(node.cpu.temperature) !== null
                       label: "TMP"
-                      value: M.num(node.g.temperature) / 100
-                      level: M.num(node.g.temperature) >= 85 ? 2 : M.num(node.g.temperature) >= 75 ? 1 : 0
-                      text: node.g.temperature !== undefined ? Math.round(node.g.temperature) + "° gpu · " + Math.round(node.cpu.temperature || 0) + "° cpu" : "—"
+                      value: (M.num(node.g.temperature) !== null ? Number(node.g.temperature) : (M.num(node.cpu.temperature) || 0)) / 100
+                      level: (M.num(node.g.temperature) || 0) >= 85 ? 2 : (M.num(node.g.temperature) || 0) >= 75 ? 1 : 0
+                      text: {
+                        var gt = M.num(node.g.temperature), ct = M.num(node.cpu.temperature)
+                        var parts = []
+                        if (gt !== null) parts.push(Math.round(gt) + "° gpu")
+                        if (ct !== null) parts.push(Math.round(ct) + "° cpu")
+                        return parts.length ? parts.join(" · ") : "—"
+                      }
                     }
 
                     Row {
@@ -522,7 +800,7 @@ Panel {
                       spacing: Style.space(10)
                       Column {
                         width: (parent.width - parent.spacing) / 2
-                        Text { text: "util"; color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
+                        Text { textFormat: Text.PlainText; text: "util"; color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
                         Sparkline {
                           width: parent.width; height: Style.space(22)
                           values: root.series("gpu.util", node.s.id)
@@ -533,7 +811,7 @@ Panel {
                       }
                       Column {
                         width: (parent.width - parent.spacing) / 2
-                        Text { text: "power"; color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
+                        Text { textFormat: Text.PlainText; text: "power"; color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
                         Sparkline {
                           width: parent.width; height: Style.space(22)
                           values: root.series("gpu.power", node.s.id)
@@ -548,23 +826,74 @@ Panel {
                       visible: !!node.t.active
                       width: parent.width
                       wrapMode: Text.WordWrap
-                      text: "󰈸 " + (node.t.reason || "throttled") + (node.t.detail ? " · " + node.t.detail : "")
-                      color: root.urgentColor
+                      textFormat: Text.PlainText
+                      text: "󰈸 " + String(node.t.reason || "throttled") + (node.t.detail ? " · " + String(node.t.detail) : "")
+                      color: (node.t.thermal || node.t.hwSlowdown) ? root.urgentColor : root.warningColor
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.caption
                     }
+                  }
 
-                    Repeater {
-                      model: root.has("health") ? (node.s.health || []) : []
-                      Text {
-                        required property var modelData
-                        width: parent.width
-                        wrapMode: Text.WordWrap
-                        text: (modelData.severity === "warn" ? "󰀦 " : "󰅚 ") + (modelData.title || modelData.id || "") + (modelData.detail ? " · " + modelData.detail : "")
-                        color: modelData.severity === "warn" ? root.accent : root.urgentColor
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.caption
-                      }
+                  // NAS node body (kind === "nas", no GPU domain)
+                  Column {
+                    visible: node.s.online && node.isNas
+                    width: parent.width
+                    spacing: Style.space(5)
+
+                    Meter {
+                      label: "CPU"
+                      value: (M.num(node.cpu.usage) || 0) / 100
+                      text: M.format(M.byId["cpu.util"], M.num(node.cpu.usage))
+                    }
+                    Meter {
+                      label: "RAM"
+                      value: (M.num(node.ram.percentage) || 0) / 100
+                      level: (M.num(node.ram.percentage) || 0) >= 95 ? 2 : (M.num(node.ram.percentage) || 0) >= 85 ? 1 : 0
+                      text: node.ram.used !== undefined && node.ram.total ? (node.ram.used / 1024).toFixed(0) + "/" + (node.ram.total / 1024).toFixed(0) + " GB" : "—"
+                    }
+                    Meter {
+                      visible: node.diskPct !== null
+                      label: "DSK"
+                      value: (node.diskPct || 0) / 100
+                      level: (node.diskPct || 0) >= 90 ? 2 : (node.diskPct || 0) >= 85 ? 1 : 0
+                      text: node.diskPct !== null ? Math.round(node.diskPct) + "%" : "—"
+                    }
+                    Text {
+                      visible: !!node.nas
+                      width: parent.width
+                      wrapMode: Text.WordWrap
+                      textFormat: Text.PlainText
+                      text: root.nasSummaryText(node.nas)
+                      color: root.dim
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                    }
+                  }
+
+                  // Stale collector notice
+                  Text {
+                    visible: node.s.online && node.staleDomains.length > 0
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    textFormat: Text.PlainText
+                    text: "󰀦 stale collectors: " + node.staleDomains.join(", ")
+                    color: root.warningColor
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
+
+                  // Health findings
+                  Repeater {
+                    model: node.s.online && root.has("health") ? (node.s.health || []) : []
+                    Text {
+                      required property var modelData
+                      width: parent.width
+                      wrapMode: Text.WordWrap
+                      textFormat: Text.PlainText
+                      text: (modelData.severity === "warn" ? "󰀦 " : "󰅚 ") + String(modelData.title || modelData.id || "") + (modelData.detail ? " · " + String(modelData.detail) : "")
+                      color: modelData.severity === "warn" ? root.warningColor : root.urgentColor
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
                     }
                   }
                 }
@@ -576,6 +905,7 @@ Panel {
             visible: root.mode === "dashboard" && root.sparks.length > 0
             width: parent.width
             horizontalAlignment: Text.AlignHCenter
+            textFormat: Text.PlainText
             text: "esc close · s settings · r reconnect · o open sparkDash"
             color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.35)
             font.family: root.fontFamily
@@ -608,15 +938,18 @@ Panel {
   component Chip: Rectangle {
     property string text: ""
     property bool strong: false
+    property bool warn: false
     implicitWidth: chipText.implicitWidth + Style.space(10)
     implicitHeight: chipText.implicitHeight + Style.space(4)
     radius: Math.max(2, Style.cornerRadius / 2)
-    color: strong ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.18) : root.faint
+    color: warn ? Qt.rgba(root.warningColor.r, root.warningColor.g, root.warningColor.b, 0.18)
+           : strong ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.18) : root.faint
     Text {
       id: chipText
       anchors.centerIn: parent
+      textFormat: Text.PlainText
       text: parent.text
-      color: parent.strong ? root.accent : root.fg
+      color: parent.warn ? root.warningColor : parent.strong ? root.accent : root.fg
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
     }
@@ -627,8 +960,8 @@ Panel {
     property string value: ""
     property int level: 0
     spacing: Style.space(4)
-    Text { text: parent.label; color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption; anchors.baseline: kvValue.baseline }
-    Text { id: kvValue; text: parent.value; color: root.levelColor(parent.level, root.fg); font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall }
+    Text { textFormat: Text.PlainText; text: parent.label; color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption; anchors.baseline: kvValue.baseline }
+    Text { id: kvValue; textFormat: Text.PlainText; text: parent.value; color: root.levelColor(parent.level, root.fg); font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall }
   }
 
   component StatTile: Column {
@@ -638,11 +971,11 @@ Panel {
     property bool hot: false
     property var values: []
     spacing: Style.space(2)
-    Text { text: parent.label; color: parent.hot ? root.accent : root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
+    Text { textFormat: Text.PlainText; text: parent.label; color: parent.hot ? root.accent : root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
     Row {
       spacing: Style.space(4)
-      Text { id: statValue; text: parent.parent.value; color: root.fg; font.family: root.fontFamily; font.pixelSize: Style.font.display; font.bold: true }
-      Text { anchors.baseline: statValue.baseline; text: parent.parent.unit; color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
+      Text { id: statValue; textFormat: Text.PlainText; text: parent.parent.value; color: root.fg; font.family: root.fontFamily; font.pixelSize: Style.font.display; font.bold: true }
+      Text { anchors.baseline: statValue.baseline; textFormat: Text.PlainText; text: parent.parent.unit; color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
     }
     Sparkline {
       width: parent.width
@@ -663,8 +996,9 @@ Panel {
 
     Text {
       id: meterLabel
-      width: Style.space(34)
+      width: Style.space(38)
       anchors.verticalCenter: parent.verticalCenter
+      textFormat: Text.PlainText
       text: parent.label
       color: root.dim
       font.family: root.fontFamily
@@ -687,7 +1021,7 @@ Panel {
         radius: parent.radius
         width: Math.round(parent.width * root.clamp01(parent.parent.value))
         color: root.levelColor(parent.parent.level, root.accent)
-        Behavior on width { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+        Behavior on width { NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic } }
       }
     }
     Text {
@@ -696,6 +1030,7 @@ Panel {
       anchors.verticalCenter: parent.verticalCenter
       width: Style.space(132)
       horizontalAlignment: Text.AlignRight
+      textFormat: Text.PlainText
       text: parent.text
       color: root.levelColor(parent.level, root.fg)
       font.family: root.fontFamily

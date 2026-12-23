@@ -15,11 +15,14 @@ whole fleet), drawn in one style:
 
 ![bar widget](screenshots/bar-widget.png)
 
-- **Metrics:** tok/s (decode, or prefill while prefilling), decode tok/s, prefill tok/s,
-  decode vs prefill, model served, inference backend, slots, request queue, KV cache, TTFT p95,
-  context length, tensor-parallel size (TP2/3/4), which Spark, nodes online, GPU utilization,
-  GPU and system power, SM clock (MHz or % of max), throttle state, GPU temperature, GPU and
-  unified memory, CPU utilization and temperature, network rx/tx, fleet power, Wh per token.
+- **Metrics:** tok/s (decode, or prefill while prefilling), decode tok/s, per-stream decode
+  tok/s, prefill tok/s, decode vs prefill, model served, inference backend, normalized slots,
+  request queue, finished requests/s, 24 h requests ok/failed, KV cache, prefix cache hit rate,
+  MTP acceptance, TTFT (p95 or mean), ITL p95, context length, tensor-parallel size (TP2/3/4),
+  which Spark, nodes online, GPU utilization, GPU and system power, SM clock (MHz or % of max),
+  throttle state, GPU temperature, GPU/VRAM and unified/system memory, CPU utilization and
+  temperature, highest disk usage, network rx/tx, fleet power (wall meter or estimate), fleet
+  average GPU temperature, active alerts, Wh per token.
 - **Spark:** `Auto` (the serving head: a cluster head before any standalone unit), `All nodes`
   (power and tok/s summed, temperature max, utilization averaged), or one specific unit.
   *Model served* on `All nodes` rotates through every model being served, the head's first,
@@ -33,10 +36,13 @@ whole fleet), drawn in one style:
 TP size comes from sparkDash's unit roles: a head plus every worker pointing at it. It turns
 red when a worker is offline.
 
-**Left-click** opens a dashboard in your Omarchy theme: the serving model with TP, backend
-and context chips, decode and prefill tok/s with sparklines, slots/queue/KV/token totals,
-fleet power and energy, and a card per unit with GPU, memory, power, SM clock and temperature
-meters, utilization and power history, throttle state and health findings.
+**Left-click** opens a dashboard in your Omarchy theme: active fleet alerts, every active
+serving port (multi-port aware) with TP, backend/version, context and idle-age chips, decode
+and prefill tok/s with per-unit sparklines, normalized slots, queue, KV, prefix cache hit
+rate, TTFT/ITL/MTP, request rates, active coding-agent sessions, fleet power (wall meter or
+estimate) and average temperature, and a card per unit (DGX Spark, discrete GPU host with
+separate VRAM/RAM meters, Apple Silicon Mac, or read-only NAS) with utilization/power history,
+stale-collector flags, throttle state and health findings.
 
 **Middle-click** opens settings in the same popup:
 
@@ -53,7 +59,7 @@ meters, utilization and power history, throttle state and health findings.
 ## Requirements
 
 - Omarchy 4 (Quattro) with the Omarchy shell.
-- A running [sparkDash](https://github.com/MiaAI-Lab/sparkDash) server (tested with 2.70)
+- A running [sparkDash](https://github.com/MiaAI-Lab/sparkDash) server (tested with 2.95)
   that this machine can reach.
 - Optional: the `qt6-websockets` package. With it, omarkDash streams sparkDash's 1-second
   WebSocket feed. Without it, omarkDash polls the REST API every 2 seconds (adjustable).

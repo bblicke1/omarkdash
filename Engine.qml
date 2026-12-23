@@ -3,13 +3,14 @@ import Quickshell
 import Quickshell.Io
 import "Metrics.js" as M
 
-// One live feed from a sparkDash server.
+// One live feed from a sparkDash server (sparkDash v2.95+).
 //
 // Preferred transport is sparkDash's /ws snapshot stream (a full fleet
-// snapshot every pollIntervalMs). It needs qt6-websockets, which Omarchy does
-// not install by default, so WsTransport.qml is loaded through a Loader: when
-// the module is missing that load fails and the engine polls the REST API
-// instead. Setting `transport` to "poll" forces polling.
+// snapshot every pollIntervalMs, including active alerts and stale-collector
+// domains). It needs qt6-websockets, which Omarchy does not install by default,
+// so WsTransport.qml is loaded through a Loader: when the module is missing
+// that load fails and the engine polls the REST API instead. Setting
+// `transport` to "poll" forces polling.
 //
 // sparkDash on loopback needs no token. A remote sparkDash with
 // SPARKDASH_TOKEN set needs it: it is read from a file (mode 600), sent as a
@@ -35,6 +36,9 @@ Item {
   property bool tokenFileReady: false
   property var sparks: []
   property var fleet: null
+  property var alerts: []
+  property var staleCollectors: ({})
+  property var updateStatus: null
   property var series: ({})
   property int revision: 0
   property double lastSnapshotAt: 0
@@ -86,13 +90,22 @@ Item {
       restarting = false
     }
     if (usingWs) Qt.callLater(function() { var tt = root.transport(); if (tt) tt.active = true })
-    else pollOnce()
+    else {
+      pollOnce()
+      pollAlerts()
+    }
     pollFleet()
+    pollUpdateStatus()
   }
 
   function seriesFor(metricId, sel) {
     var list = series[M.seriesKey(metricId, sel)]
     return list ? list : []
+  }
+
+  function staleDomainsFor(sparkId) {
+    var d = staleCollectors && sparkId ? staleCollectors[sparkId] : null
+    return Array.isArray(d) ? d : []
   }
 
   function trackedPairs() {
@@ -122,7 +135,7 @@ Item {
     var pairs = trackedPairs()
     for (var i = 0; i < pairs.length; i++) {
       var k = M.seriesKey(pairs[i].metric, pairs[i].spark)
-      var r = M.evaluate(pairs[i].metric, sparks, pairs[i].spark, fleet)
+      var r = M.evaluate(pairs[i].metric, sparks, pairs[i].spark, fleet, alerts)
       var prev = series[k] || []
       var kept = prev.slice(Math.max(0, prev.length - historyPoints + 1))
       kept.push(r.series === null || r.series === undefined ? NaN : Number(r.series))
@@ -136,6 +149,8 @@ Item {
     var payload
     try { payload = JSON.parse(text) } catch (e) { return }
     if (!payload || payload.type !== "snapshot" || !Array.isArray(payload.sparks)) return
+    alerts = payload.alerts && Array.isArray(payload.alerts.active) ? payload.alerts.active : []
+    staleCollectors = (payload.staleCollectors && typeof payload.staleCollectors === "object") ? payload.staleCollectors : ({})
     if (payload.refreshInterval) refreshInterval = payload.refreshInterval
     ingestSparks(payload.sparks)
   }
@@ -181,6 +196,7 @@ Item {
           if (--left === 0) {
             root.pollInFlight = false
             root.refreshInterval = root.pollMs
+            root.staleCollectors = ({})
             root.ingestSparks(out)
           }
         })
@@ -193,6 +209,27 @@ Item {
     request("/api/fleet-energy", function(code, body) {
       if (code === 200) { try { root.fleet = JSON.parse(body) } catch (e) {} }
       else if (code === 401 || code === 403) root.noteHttpFailure(code)
+    })
+  }
+
+  // Polling-mode fallback for active alerts (WS delivers them in every snapshot).
+  function pollAlerts() {
+    if (usingWs || authRejected || !tokenFileReady) return
+    request("/api/alerts", function(code, body) {
+      if (code === 200) {
+        try {
+          var data = JSON.parse(body)
+          root.alerts = data && Array.isArray(data.active) ? data.active : []
+        } catch (e) {}
+      }
+    })
+  }
+
+  // Read-only upstream version check introduced in sparkDash v2.95.0.
+  function pollUpdateStatus() {
+    if (authRejected || !tokenFileReady) return
+    request("/api/update-status", function(code, body) {
+      if (code === 200) { try { root.updateStatus = JSON.parse(body) } catch (e) {} }
     })
   }
 
@@ -295,6 +332,16 @@ Item {
     interval: 15000
     repeat: true
     running: root.tokenFileReady && !root.authRejected
-    onTriggered: root.pollFleet()
+    onTriggered: {
+      root.pollFleet()
+      if (!root.usingWs) root.pollAlerts()
+    }
+  }
+
+  Timer {
+    interval: 1800000
+    repeat: true
+    running: root.tokenFileReady && !root.authRejected
+    onTriggered: root.pollUpdateStatus()
   }
 }
